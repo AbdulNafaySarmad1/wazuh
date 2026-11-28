@@ -262,9 +262,13 @@ def unix():
     names, time_suite = build(system)
     tests, pattern = registered_tests(names)
     results = []
+    missing_case_report = False
     if pattern:
         command("native-binary-architecture", ["file", *(test["command"][0] for test in tests)])
         env = os.environ.copy()
+        case_reports = EVIDENCE / "ctest-cases"
+        case_reports.mkdir(exist_ok=True)
+        env["GTEST_OUTPUT"] = f"xml:{case_reports}{os.sep}"
         if system == "Darwin":
             env["DYLD_LIBRARY_PATH"] = os.pathsep.join(map(str, (BUILD / "lib", BUILD / "bin")))
         else:
@@ -277,12 +281,16 @@ def unix():
         )
         results.append(status)
         for test in tests:
+            binary = Path(test["command"][0])
             if test["name"] == COLLECTOR_IMPL:
-                results.append(gtest(COLLECTOR_IMPL, test["command"][0], test_directory(test), env))
+                results.append(gtest(COLLECTOR_IMPL, binary, test_directory(test), env))
+            elif not (case_reports / f"{binary.name}.xml").is_file():
+                print(f"Missing GoogleTest report for {test['name']}.")
+                missing_case_report = True
     if time_suite:
         command("timestamp-binary-architecture", ["file", time_suite])
         results.append(gtest("timestamps", time_suite, BUILD))
-    return next((status for status in results if status), 0)
+    return next((status for status in results if status), int(missing_case_report))
 
 
 def cross():
@@ -324,6 +332,7 @@ def registry_probe(env):
     path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall" + "\\" + name
     view = winreg.KEY_WOW64_64KEY
     created = False
+    cleanup = "not created"
     observed = None
     error = None
     try:
@@ -347,16 +356,22 @@ def registry_probe(env):
         error = str(failure)
     finally:
         if created:
+            cleanup = "failed"
             try:
                 winreg.DeleteKeyEx(winreg.HKEY_LOCAL_MACHINE, path, view)
-            except OSError as failure:
+                try:
+                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path, 0, winreg.KEY_READ | view):
+                        raise RuntimeError("Registry fixture still exists after deletion")
+                except FileNotFoundError:
+                    cleanup = "verified absent"
+            except (OSError, RuntimeError) as failure:
                 error = f"{error or ''} Registry fixture cleanup failed: {failure}"
-    print(f"Live uninstall-registry provider size: {observed!r}. {error or 'Fixture removed.'}")
+    print(f"Live uninstall-registry provider size: {observed!r}. Fixture cleanup: {cleanup}. {error or ''}".rstrip())
     suite = ET.Element("testsuite", name="live_registry_provider", tests="1", failures=str(int(error is not None)))
     case = ET.SubElement(suite, "testcase", name="UnmeasuredUninstallPackage", classname="live_registry_provider")
     if error:
         ET.SubElement(case, "failure", message=error)
-    ET.SubElement(case, "system-out").text = f"Raw provider size: {observed!r}"
+    ET.SubElement(case, "system-out").text = f"Raw provider size: {observed!r}\nFixture cleanup: {cleanup}"
     ET.ElementTree(suite).write(EVIDENCE / "registry-provider.xml", encoding="utf-8", xml_declaration=True)
     return int(error is not None)
 
@@ -399,16 +414,17 @@ def summary():
                 entry = json.loads(raw)
                 line(f"| `{entry['step']}` | {entry['exit_code']} |")
         line("\n| Report | Cases | Failures | Errors | Skipped |\n|---|---:|---:|---:|---:|")
-        for report in sorted(EVIDENCE.glob("*.xml")):
+        for report in sorted(EVIDENCE.rglob("*.xml")):
+            report_name = report.relative_to(EVIDENCE).as_posix()
             try:
                 suite = ET.parse(report).getroot()
             except ET.ParseError:
-                line(f"| {report.name} | Invalid or incomplete XML | | | |")
+                line(f"| {report_name} | Invalid or incomplete XML | | | |")
                 continue
             counts = [suite.get(key, "0") for key in ("tests", "failures", "errors")]
             counts.append(suite.get("skipped", str(len(suite.findall(".//testcase/skipped")))))
-            line(f"| {report.name} | {' | '.join(counts)} |")
-        line("\nCTest counts suites. GoogleTest XML counts cases. Registry XML covers the real provider on Windows.")
+            line(f"| {report_name} | {' | '.join(counts)} |")
+        line("\nCTest counts suites. GoogleTest XML counts cases, including the cases in ctest-cases/. Registry XML covers the real provider on Windows.")
         line("Windows binaries are built on Linux. Syscollector fixtures mock the provider and transport while using local SQLite.")
         line("A replay can fail on the historical base. Refer to the logs for the exact assertion and exit code.")
 
