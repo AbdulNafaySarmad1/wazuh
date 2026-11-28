@@ -1,0 +1,237 @@
+name: Contributor native validation
+
+on:
+  workflow_dispatch:
+    inputs:
+      contribution_sha:
+        description: 'Exact 40-character SHA in this fork (empty uses the selected validation branch tip)'
+        type: string
+      baseline_sha:
+        description: 'Optional exact 40-character SHA in wazuh/wazuh'
+        type: string
+      platforms:
+        description: 'Runner group'
+        type: choice
+        default: macos
+        options: [macos, macos-intel, macos-arm64, linux, windows, all]
+      component:
+        description: 'Component and test selection'
+        type: choice
+        default: inventory
+        options: [inventory, data-provider, syscollector, timestamps]
+      replay_41946:
+        description: 'Replay PR 41946 test fixtures against its historical base (expected failures)'
+        type: boolean
+        default: false
+  push:
+    branches: ['validation/**']
+    paths:
+      - '.github/workflows/contributor-native-validation.yml'
+      - '.github/scripts/contributor-native-validation/**'
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    if: github.repository == 'AbdulNafaySarmad1/wazuh' && github.event.repository.fork && startsWith(github.ref, 'refs/heads/validation/')
+    runs-on: ubuntu-24.04
+    permissions: {}
+    timeout-minutes: 5
+    outputs:
+      unix: ${{ steps.matrix.outputs.unix }}
+      windows: ${{ steps.matrix.outputs.windows }}
+      component: ${{ steps.matrix.outputs.component }}
+    steps:
+      - name: Select revisions and runners
+        id: matrix
+        env:
+          CONTRIBUTION_SHA: ${{ inputs.contribution_sha || github.sha }}
+          BASELINE_SHA: ${{ inputs.baseline_sha }}
+          PLATFORMS: ${{ inputs.platforms || 'macos-intel' }}
+          COMPONENT: ${{ inputs.component || 'timestamps' }}
+          REPLAY: ${{ inputs.replay_41946 == true }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+
+          contribution = os.environ["CONTRIBUTION_SHA"].lower()
+          baseline = os.environ["BASELINE_SHA"].lower()
+          replay = os.environ["REPLAY"] == "true"
+          if any(not re.fullmatch(r"[0-9a-f]{40}", sha) for sha in [contribution] + ([baseline] if baseline else [])):
+              raise SystemExit("Pass full, 40-character commit hashes.")
+          if replay and (baseline, contribution) != (
+              "51812fa51582efb35ffc6c5713f296ba004e75c0",
+              "72fb529a709965434b854e8ed84d81264d91702c",
+          ):
+              raise SystemExit("PR 41946 replay requires the historical base and exact PR head.")
+
+          rows = [dict(revision="contribution", repository=os.environ["GITHUB_REPOSITORY"], sha=contribution, replay=False)]
+          if baseline:
+              rows.append(dict(revision="baseline", repository="wazuh/wazuh", sha=baseline, replay=replay))
+          platform = os.environ["PLATFORMS"]
+          unix = [
+              dict(row, runner=label, arch=arch)
+              for group, label, arch in [
+                  ("macos-intel", "macos-15-intel", "X64"),
+                  ("macos-arm64", "macos-15", "ARM64"),
+                  ("linux", "ubuntu-24.04", "X64"),
+              ]
+              if platform in (group, "all") or (platform == "macos" and group.startswith("macos-"))
+              for row in rows
+          ]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"unix={json.dumps(unix)}", file=output)
+              print(f"windows={json.dumps(rows if platform in ('windows', 'all') else [])}", file=output)
+              print(f"component={os.environ['COMPONENT']}", file=output)
+          PY
+
+  unix:
+    name: ${{ matrix.runner }} / ${{ matrix.revision }}
+    needs: plan
+    if: needs.plan.outputs.unix != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.unix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 80
+    env:
+      EXPECTED_SHA: ${{ matrix.sha }}
+      EXPECTED_ARCH: ${{ matrix.arch }}
+      COMPONENT: ${{ needs.plan.outputs.component }}
+      REPLAY: ${{ matrix.replay }}
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+    steps:
+      - name: Check out validation tools
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          path: ci
+          persist-credentials: false
+      - name: Record runner details
+        run: python3 ci/.github/scripts/contributor-native-validation/validate.py info
+      - name: Check out exact source revision
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.sha }}
+          path: source
+          persist-credentials: false
+      - name: Build and test natively
+        id: validate
+        run: python3 ci/.github/scripts/contributor-native-validation/validate.py unix
+      - name: Summarize validation
+        if: always()
+        env:
+          VALIDATION_OUTCOME: ${{ steps.validate.outcome }}
+        run: python3 ci/.github/scripts/contributor-native-validation/validate.py summary
+      - name: Upload validation evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: native-${{ matrix.runner }}-${{ matrix.revision }}-attempt-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 14
+
+  windows-build:
+    name: Windows i686 cross-build / ${{ matrix.revision }}
+    needs: plan
+    if: needs.plan.outputs.windows != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.windows) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    env:
+      EXPECTED_SHA: ${{ matrix.sha }}
+      EXPECTED_ARCH: X64
+      COMPONENT: ${{ needs.plan.outputs.component }}
+      REPLAY: ${{ matrix.replay }}
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+    steps:
+      - name: Check out validation tools
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          path: ci
+          persist-credentials: false
+      - name: Record runner details
+        run: python3 ci/.github/scripts/contributor-native-validation/validate.py info
+      - name: Check out exact source revision
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.sha }}
+          path: source
+          persist-credentials: false
+      - name: Install MinGW and cross-build
+        id: validate
+        run: python3 ci/.github/scripts/contributor-native-validation/validate.py cross
+      - name: Transfer binaries to Windows
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-binaries-${{ matrix.revision }}
+          path: windows-bundle/
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+      - name: Summarize cross-build
+        if: always()
+        env:
+          VALIDATION_OUTCOME: ${{ steps.validate.outcome }}
+        run: python3 ci/.github/scripts/contributor-native-validation/validate.py summary
+      - name: Upload cross-build evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cross-windows-${{ matrix.revision }}-attempt-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 14
+
+  windows:
+    name: Windows native execution / ${{ matrix.revision }}
+    needs: [plan, windows-build]
+    if: always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.windows != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.windows) }}
+    runs-on: windows-2025
+    timeout-minutes: 35
+    env:
+      EXPECTED_SHA: ${{ matrix.sha }}
+      EXPECTED_ARCH: X64
+      COMPONENT: ${{ needs.plan.outputs.component }}
+    steps:
+      - name: Check out validation tools
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          path: ci
+          persist-credentials: false
+      - name: Record runner details
+        run: python ci/.github/scripts/contributor-native-validation/validate.py info
+      - name: Fetch cross-built tests for this revision
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-binaries-${{ matrix.revision }}
+          path: windows-bundle
+      - name: Run tests on Windows
+        id: validate
+        run: python ci/.github/scripts/contributor-native-validation/validate.py windows
+      - name: Summarize native execution
+        if: always()
+        env:
+          VALIDATION_OUTCOME: ${{ steps.validate.outcome }}
+        run: python ci/.github/scripts/contributor-native-validation/validate.py summary
+      - name: Upload validation evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: native-windows-2025-${{ matrix.revision }}-attempt-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 14
